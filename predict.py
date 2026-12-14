@@ -1,10 +1,11 @@
-"""Classify one image using the exported TorchScript model."""
+"""Classify an image or scan frames from a camera using the TorchScript model."""
 
 import argparse
 import json
 from pathlib import Path
 import time
 
+import cv2
 import serial
 import torch
 from PIL import Image
@@ -23,7 +24,13 @@ SERIAL_CODES = {
 
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("image", type=Path, help="Image file to classify")
+    parser.add_argument(
+        "image", type=Path, nargs="?", help="Image file to classify"
+    )
+    parser.add_argument(
+        "--camera",
+        help="Camera index (for example 0) or video stream URL to scan.",
+    )
     parser.add_argument(
         "--model",
         type=Path,
@@ -64,12 +71,65 @@ def send_serial_signal(port, baudrate, startup_delay, class_name):
         raise RuntimeError(
             f"Serial write was incomplete: sent {written} of {len(message)} bytes."
         )
-    print(f"Sent serial code {message.decode('ascii').strip()} for {class_name}.")
+
+
+def predict_class(model, image, preprocess, labels):
+    image_tensor = preprocess(image.convert("RGB")).unsqueeze(0)
+    with torch.inference_mode():
+        scores = model(image_tensor)[0]
+    return labels[scores.argmax().item()]
+
+
+def run_camera(camera_source, model, preprocess, labels, args):
+    source = int(camera_source) if camera_source.isdecimal() else camera_source
+    camera = cv2.VideoCapture(source)
+    if not camera.isOpened():
+        camera.release()
+        raise SystemExit(f"Could not open camera or video stream: {camera_source}")
+
+    try:
+        while True:
+            success, frame = camera.read()
+            if not success:
+                raise RuntimeError("Could not read a frame from the camera.")
+
+            display_frame = frame.copy()
+            cv2.putText(
+                display_frame,
+                "SPACE: classify   Q: quit",
+                (10, 30),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.7,
+                (0, 255, 0),
+                2,
+            )
+            cv2.imshow("Garbage segregation camera", display_frame)
+            key = cv2.waitKey(1) & 0xFF
+            if key in (ord("q"), 27):
+                break
+            if key == ord(" "):
+                rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                predicted_class = predict_class(
+                    model, Image.fromarray(rgb_frame), preprocess, labels
+                )
+                print(predicted_class, flush=True)
+                if args.serial_port:
+                    send_serial_signal(
+                        args.serial_port,
+                        args.baudrate,
+                        args.serial_startup_delay,
+                        predicted_class,
+                    )
+    finally:
+        camera.release()
+        cv2.destroyAllWindows()
 
 
 def main():
     args = parse_args()
-    if not args.image.is_file():
+    if (args.image is None) == (args.camera is None):
+        raise SystemExit("Provide exactly one image path or --camera source.")
+    if args.image is not None and not args.image.is_file():
         raise SystemExit(f"Image not found: {args.image}")
     if not args.model.is_file():
         raise SystemExit(f"Model not found: {args.model}")
@@ -85,17 +145,14 @@ def main():
             transforms.Normalize(NORMALIZE_MEAN, NORMALIZE_STD),
         ]
     )
+    if args.camera is not None:
+        run_camera(args.camera, model, preprocess, labels, args)
+        return
+
     with Image.open(args.image) as image:
-        image_tensor = preprocess(image.convert("RGB")).unsqueeze(0)
-
-    with torch.inference_mode():
-        scores = torch.softmax(model(image_tensor), dim=1)[0]
-    ranked_indices = torch.argsort(scores, descending=True).tolist()
-    for index in ranked_indices:
-        print(f"{labels[index]}: {scores[index].item() * 100:.2f}%")
-
+        predicted_class = predict_class(model, image, preprocess, labels)
+    print(predicted_class)
     if args.serial_port:
-        predicted_class = labels[ranked_indices[0]]
         send_serial_signal(
             args.serial_port,
             args.baudrate,
